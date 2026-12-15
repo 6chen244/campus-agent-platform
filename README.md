@@ -30,6 +30,7 @@ FastAPI 分层服务 + 混合检索 RAG + function calling Agent 工具路由 + 
 | 工具路由 | 7 条真实请求命中 3 种工具：`search_campus_kb` ×5、`calculate` ×1、`escalate_to_staff` ×1 | `POST /api/chat/ask` 返回 `tool` |
 | 连接复用优化 | 单轮 **5.6 ms → 1.5 ms（-73%）** | 每线程复用 SQLite 连接，见 `store/db.py` |
 | 引用溯源 | 每条回答带 top-k 片段来源，评测时按文档标题过滤噪声 | `retrieval.citations` |
+| MCP server | stdio 暴露 **6 个工具**；真实 MCP Client 冒烟：`search_campus_kb` 命中《宿舍管理规定》、`calculate` 69967.8、`get_document` 246 字 | `PYTHONPATH=. python scripts/mcp_smoke.py` |
 
 **口径说明**：LLM 模式请求的模型名是 `deepseek-chat`，服务端响应里实际返回的模型标识为 `deepseek-flash`，成本按接口公开单价估算、不含检索与基础设施开销。离线模式的 86.7% 是在这 30 条上调过检索阈值与输出条数得到的（**有过拟合成分**），LLM 的 93.3% 是通用 Prompt 零样本跑出来的——两个数字不能简单相减说"LLM 只强 6.6 个点"，看**均分 4.36 → 4.81** 和**失败类型**更有意义。两套数字在 UI 与 README 中始终分开标注，不混用。
 
@@ -63,6 +64,7 @@ FastAPI 分层服务 + 混合检索 RAG + function calling Agent 工具路由 + 
 │  api/kb.py      POST /upload · POST /reindex · GET /stats · GET /chunks         │
 │  api/eval_api.py POST /run · GET /cases · GET /history                          │
 │  api/metrics.py GET /summary（指标 + 口径）                                     │
+│  mcp_server/    MCP (stdio)：6 个工具，复用同一份 rag / tools 实现，不复制逻辑   │
 │                                                                                │
 │  agent/router.py  plan ──▶ tool ──▶ retrieval ──▶ generate(stream)              │
 │     ├─ plan: function calling（有 key）/ 启发式路由（无 key），max_steps=5       │
@@ -141,7 +143,7 @@ LLM_API_KEY=sk-xxx docker compose up -d --build
 
 ```bash
 cd backend && PYTHONPATH=. python -m unittest discover -s tests -v
-# 7 tests OK（health / meta / kb / 命中引用 / 边界拒答 / SSE 事件序列 / 评测+指标）
+# 9 tests OK（health / meta / kb / 命中引用 / 边界拒答 / SSE 事件序列 / 评测+指标 / MCP 工具清单 / MCP 真实调用）
 ```
 
 ---
@@ -160,6 +162,60 @@ cd backend && PYTHONPATH=. python -m unittest discover -s tests -v
 | GET | `/api/kb/stats` `/api/kb/chunks` | 文档清单 / 切分预览 |
 | POST | `/api/eval/run` | 跑 30 条用例，返回分类通过率与逐条明细 |
 | GET | `/api/metrics/summary` | 成功率 / P95 / 首字 / 成本 / 缓存 / 检索命中 / 拒答率 + **指标口径** |
+
+---
+
+## MCP Server（stdio）
+
+除了 HTTP 接口，同一套知识库能力还以 **MCP server** 形式暴露给任意 MCP Host（Claude Desktop、WorkBuddy、Cursor、自研 Agent）：
+
+```bash
+cd backend
+PYTHONPATH=. python -m mcp_server        # stdio 传输；首次启动索引为空会自动入库
+PYTHONPATH=. python scripts/mcp_smoke.py # 用真实 MCP Client 验证 initialize / list_tools / call_tool
+```
+
+在 MCP Host 的配置里挂载（路径按本机实际目录改）：
+
+```json
+{
+  "mcpServers": {
+    "campus-kb": {
+      "command": "python",
+      "args": ["-m", "mcp_server"],
+      "cwd": "C:/path/to/campus-agent-platform/backend",
+      "env": { "PYTHONPATH": "." }
+    }
+  }
+}
+```
+
+| MCP 工具 | 作用 | 对应 HTTP / 内部实现 |
+|---|---|---|
+| `search_campus_kb(query, top_k=5)` | 混合检索知识库，返回命中条款、分数与引用 | 同一个 `rag.retriever.retrieve` |
+| `list_documents()` | 列出 29 篇文档的标题、分类、条数与字数 | `rag.ingest.load_docs` |
+| `get_document(title)` | 按标题取整篇文档内容（支持唯一子串匹配） | `data/kb_docs/docs.json` |
+| `get_class_schedule(topic)` | 选课 / 补退选 / 考试周等教务节点条款 | `agent.tools.run_tool` |
+| `calculate(expression)` | AST 白名单四则运算，不做 `eval` | `agent.tools.run_tool` |
+| `escalate_to_staff(topic)` | 投诉 / 申诉 / 转人工：返回部门渠道并标记 `escalated` | `agent.tools.run_tool` |
+
+**本机实测**（`scripts/mcp_smoke.py`，mcp 2.3.0，真实 stdio 子进程）：
+
+```
+server: campus-kb 1.0.0
+tools: ['search_campus_kb', 'list_documents', 'get_document', 'get_class_schedule', 'calculate', 'escalate_to_staff']
+search_campus_kb hit= True titles= ['宿舍管理规定', '校园网络接入', '学费缴纳方式']
+calculate: {'ok': True, 'output': '69967.8'}
+get_document found= True chars= 246
+list_documents count= 29
+```
+
+**两个容易踩的坑，都是实测出来的**：
+
+1. **stdio 的 stdout 只能留给 JSON-RPC**。本项目日志是每行一条 JSON（默认写 stdout，方便容器采集），直接接 MCP 会让 Host 解析失败。解法是 `LOG_STREAM=stderr`：server 在导入 `app.*` **之前**设置该环境变量，因为 logging 在首次 `get_logger()` 时就已绑定输出流（`app/core/logging.py`）。
+2. **mcp 2.x 的 API 改名了**：v1 的 `mcp.server.fastmcp.FastMCP` 在 2.x 里是 `mcp.server.mcpserver.MCPServer`，响应字段也从 `serverInfo / structuredContent / inputSchema` 变成 snake_case。requirements 里钉了 `mcp>=2.0,<3.0`，避免 pip 解析到不兼容的大版本。
+
+**边界**：只有 stdio 传输，没有 streamable-HTTP/SSE、没有鉴权和请求级审计；`mcp_server/` 只是把现有能力换个协议暴露，不额外复制检索逻辑——修 RAG 或工具时 HTTP 与 MCP 同时生效。
 
 ---
 
@@ -263,7 +319,10 @@ campus-agent-platform/
 │  │  └─ store/db.py             # 会话/埋点/评测/缓存，线程复用连接
 │  ├─ data/{kb_docs,eval}/       # 29 篇知识文档 + 30 条用例
 │  ├─ scripts/extract_kb.py      # 从案例三 prompt1.txt 抽取知识
-│  ├─ tests/test_smoke.py        # 7 个用例，标准库 unittest，无需 pytest
+│  ├─ mcp_server/{__main__,server}.py # MCP stdio server：6 个工具，复用 app.rag / app.agent.tools
+│  ├─ scripts/mcp_smoke.py       # 真实 MCP Client 冒烟：initialize / list_tools / call_tool
+│  ├─ tests/test_smoke.py        # 7 个 HTTP 链路用例，标准库 unittest，无需 pytest
+│  ├─ tests/test_mcp.py          # 2 个 MCP 协议级用例（拉起 stdio 子进程）
 │  ├─ Dockerfile  requirements.txt  .env.example
 ├─ frontend/
 │  ├─ src/pages/{ChatPage,KnowledgePage,EvalPage}.tsx
@@ -284,6 +343,7 @@ campus-agent-platform/
 | 知识载体 | 5227 字 Prompt 内联 89 条 | 29 篇文档 → RAG 检索 + 引用溯源 |
 | 检索 | 无（全量知识塞上下文） | 向量 + BM25 混合，RRF 融合 |
 | Agent | 无 | 4 工具 function calling 路由，max_steps=5 |
+| 对外协议 | 无 | HTTP + SSE + **MCP（stdio，6 个工具）** |
 | 评测 | 脚本直接调类 | 打 HTTP 全链路，落库、可看趋势 |
 | 可观测 | 日志文件 | 埋点 + 指标接口 + 口径定义 + 前端看板 |
 | 降级 | 单一异常映射 | 8 类降级路径，全部留痕 |

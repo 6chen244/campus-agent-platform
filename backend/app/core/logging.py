@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import time
 from typing import Any
@@ -33,7 +34,10 @@ def setup_logging() -> None:
     global _CONFIGURED
     if _CONFIGURED:
         return
-    handler = logging.StreamHandler(sys.stdout)
+    # MCP stdio 传输用 stdout 走 JSON-RPC，日志必须让到 stderr，否则一行 JSON 日志就会污染协议。
+    # 默认仍是 stdout（便于容器日志采集），仅在 LOG_STREAM=stderr 时切换。
+    stream = sys.stderr if os.getenv("LOG_STREAM", "stdout").strip().lower() == "stderr" else sys.stdout
+    handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonFormatter())
     root = logging.getLogger()
     root.handlers = [handler]
