@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.env
+data/*.sqlite3
+data/*.sqlite3-*
+data/uploads/
+tests/
+.pytest_cache/
+Dockerfile
+.dockerignore

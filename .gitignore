@@ -1,0 +1,25 @@
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 密钥与本地配置
+.env
+!.env.example
+
+# 运行时数据（索引与埋点可重建，不入库）
+backend/data/*.sqlite3
+backend/data/*.sqlite3-*
+backend/data/uploads/
+
+# node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+*.log
+.DS_Store
+
+# 本地评测导出（README 已记录结果，不入库）
+backend/data/eval/last_*.json

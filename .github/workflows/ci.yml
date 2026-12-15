@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: backend / unittest
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Extract knowledge base
+        run: |
+          # 仓库里已带 data/kb_docs/docs.json；若被清理则尝试从案例三源文件重建
+          test -f data/kb_docs/docs.json || python scripts/extract_kb.py --source ../案例三/prompt1.txt
+      - name: Run tests
+        env:
+          EMBEDDING_BACKEND: hash
+        run: PYTHONPATH=. python -m unittest discover -s tests -v
+
+  frontend:
+    name: frontend / build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci || npm install
+      - run: npm run build

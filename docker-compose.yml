@@ -1,0 +1,32 @@
+services:
+  api:
+    build: ./backend
+    container_name: campus-agent-api
+    environment:
+      DATA_DIR: /app/data
+      DB_PATH: /app/data/app.sqlite3
+      INDEX_PATH: /app/data/kb_index.sqlite3
+      CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080
+      # 留空即进入离线抽取式模式；填了就走真实 LLM
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      EMBEDDING_BACKEND: ${EMBEDDING_BACKEND:-hash}
+    volumes:
+      - agent-data:/app/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  web:
+    build: ./frontend
+    container_name: campus-agent-web
+    depends_on:
+      api:
+        condition: service_started
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  agent-data:
