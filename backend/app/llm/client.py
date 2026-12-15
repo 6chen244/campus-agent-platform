@@ -76,6 +76,7 @@ class LLMClient:
         self.settings = get_settings()
         self.last_usage = Usage()
         self._client = None
+        self._budget_ok: bool | None = None
         if self.settings.llm_enabled:
             from openai import OpenAI
 
@@ -88,7 +89,26 @@ class LLMClient:
 
     @property
     def available(self) -> bool:
-        return self._client is not None
+        """密钥可用且未超出每日预算时才走模型；超预算自动降级离线引擎。"""
+        if self._client is None:
+            return False
+        budget = self.settings.daily_token_budget
+        if budget <= 0:
+            return True
+        if self._budget_ok is None:
+            from ..store import db
+
+            try:
+                used = db.tokens_today()
+            except Exception:  # noqa: BLE001 - 读取失败不阻断，按可用处理
+                used = 0
+            self._budget_ok = used < budget
+            if not self._budget_ok:
+                logger.warning(
+                    "当日 token 预算已用尽，降级离线引擎",
+                    extra={"extra_fields": {"used": used, "budget": budget}},
+                )
+        return self._budget_ok
 
     def _call(self, messages: list[dict[str, Any]], stream: bool, tools: list[dict] | None = None):
         attempts = self.settings.llm_max_retries + 1

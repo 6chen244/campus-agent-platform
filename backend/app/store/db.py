@@ -314,6 +314,18 @@ def cache_store(question: str, vec: np.ndarray, answer: str, citations: list) ->
         )
 
 
+def tokens_today(now: float | None = None) -> int:
+    """今日（UTC 自然日）累计消耗 token，用于每日预算熔断。"""
+    ts = time.time() if now is None else now
+    day_start = ts - (ts % 86400)
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM traces WHERE ts >= ?",
+            (day_start,),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
 def cache_size() -> int:
     with get_conn() as conn:
         row = conn.execute("SELECT COUNT(*) AS n FROM answer_cache").fetchone()

@@ -6,16 +6,26 @@ services:
       DATA_DIR: /app/data
       DB_PATH: /app/data/app.sqlite3
       INDEX_PATH: /app/data/kb_index.sqlite3
-      CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080
+      # 同源经 nginx 反代不依赖 CORS；这里仅为直连 8000 调试时可用
+      CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173
       # 留空即进入离线抽取式模式；填了就走真实 LLM
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
       EMBEDDING_BACKEND: ${EMBEDDING_BACKEND:-hash}
+      # 公网防护：IP 限流 + 每日 token 上限（0=不限，用尽自动降级离线）
+      RATELIMIT_ENABLED: ${RATELIMIT_ENABLED:-true}
+      DAILY_TOKEN_BUDGET: ${DAILY_TOKEN_BUDGET:-0}
     volumes:
       - agent-data:/app/data
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
     restart: unless-stopped
 
   web:
@@ -23,9 +33,15 @@ services:
     container_name: campus-agent-web
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "8080:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
     restart: unless-stopped
 
 volumes:

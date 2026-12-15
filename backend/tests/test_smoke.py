@@ -17,6 +17,7 @@ from pathlib import Path
 _TEST_DIR = Path(tempfile.mkdtemp(prefix="campus-agent-test-"))
 os.environ.setdefault("DB_PATH", str(_TEST_DIR / "test.sqlite3"))
 os.environ.setdefault("LOG_LEVEL", "WARNING")
+os.environ.setdefault("RATELIMIT_ENABLED", "false")  # 测试内高频调用接口，关闭限流
 
 from fastapi.testclient import TestClient  # noqa: E402
 

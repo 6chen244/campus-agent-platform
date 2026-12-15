@@ -85,6 +85,9 @@ class Settings:
     # 服务
     cors_origins: tuple[str, ...]
     log_level: str
+    static_dir: Path
+    ratelimit_enabled: bool
+    daily_token_budget: int
 
     @property
     def llm_enabled(self) -> bool:
@@ -128,4 +131,7 @@ def get_settings() -> Settings:
         cache_threshold=_float("CACHE_THRESHOLD", 0.95),
         cors_origins=tuple(o.strip() for o in origins.split(",") if o.strip()),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        static_dir=Path(os.getenv("STATIC_DIR", BACKEND_DIR / "static")).resolve(),
+        ratelimit_enabled=_bool("RATELIMIT_ENABLED", True),
+        daily_token_budget=_int("DAILY_TOKEN_BUDGET", 0),
     )

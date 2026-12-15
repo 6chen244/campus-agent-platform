@@ -13,6 +13,8 @@ venv/
 backend/data/*.sqlite3
 backend/data/*.sqlite3-*
 backend/data/uploads/
+# 单端口模式的前端构建产物（由前端构建后复制生成）
+backend/static/
 
 # node
 node_modules/
