@@ -6,6 +6,9 @@ FastAPI 分层服务 + 混合检索 RAG + function calling Agent 工具路由 + 
 > 前身是课程实验「贸大百事通助理」：5227 字 System Prompt 内联 89 条校园知识、30 条自建评测用例。
 > 本项目把那 89 条知识抽成独立文档走 RAG，Prompt 压到约 900 字，并把评测从脚本调用改成打真实 HTTP 链路。
 
+**在线体验（LLM 模式 · 已上线）**：https://campus-agent-kb.app.workbuddy.host/?sharecode=KT4TRPT5MU
+已配置 IP 限流、每日 300k token 预算熔断（用尽自动降级离线引擎），无需登录即可试对话 / 知识库 / 评测看板。
+
 ---
 
 ## 关键数据（本机实测，可复跑）
@@ -31,6 +34,8 @@ FastAPI 分层服务 + 混合检索 RAG + function calling Agent 工具路由 + 
 | 连接复用优化 | 单轮 **5.6 ms → 1.5 ms（-73%）** | 每线程复用 SQLite 连接，见 `store/db.py` |
 | 引用溯源 | 每条回答带 top-k 片段来源，评测时按文档标题过滤噪声 | `retrieval.citations` |
 | MCP server | stdio 暴露 **6 个工具**；真实 MCP Client 冒烟：`search_campus_kb` 命中《宿舍管理规定》、`calculate` 69967.8、`get_document` 246 字 | `PYTHONPATH=. python scripts/mcp_smoke.py` |
+| 公网实测 | 首页 200、`/health` chunks=29、SSE 客户端首字 **881 ms**、越界拒答、评测 limit=5 通过 **5/5** | 对线上链接跑 `scripts/http_smoke.py` 同口径检查 |
+| Docker Compose | GitHub Actions `docker / compose`：`build` → `up -d --wait`（两容器 healthy）→ 经 nginx:8080 全链路冒烟 → `down -v`，**42 s 全绿** | `.github/workflows/ci.yml` |
 
 **口径说明**：LLM 模式请求的模型名是 `deepseek-chat`，服务端响应里实际返回的模型标识为 `deepseek-flash`，成本按接口公开单价估算、不含检索与基础设施开销。离线模式的 86.7% 是在这 30 条上调过检索阈值与输出条数得到的（**有过拟合成分**），LLM 的 93.3% 是通用 Prompt 零样本跑出来的——两个数字不能简单相减说"LLM 只强 6.6 个点"，看**均分 4.36 → 4.81** 和**失败类型**更有意义。两套数字在 UI 与 README 中始终分开标注，不混用。
 
@@ -128,23 +133,57 @@ npm run dev        # http://127.0.0.1:5173，已配置 /api 代理到 8011
 npm run build      # 产物 dist/，164 kB JS / 54 kB gzip
 ```
 
-### 3) 一键部署
+### 3) 一键部署：Docker Compose（两个容器）
 
 ```bash
 # 在项目根目录
-LLM_API_KEY=sk-xxx docker compose up -d --build
+LLM_API_KEY=sk-xxx docker compose up -d --build --wait
 # web  http://localhost:8080
 # api  http://localhost:8000/docs
 ```
 
-`docker-compose.yml` 只有 `api` + `web` 两个服务：向量索引内嵌在 SQLite，**不需要额外起 Chroma**。换成 Chroma/pgvector 只需替换 `rag/store.py` 的 `build_index` 与 `vector_search`。
+`docker-compose.yml` 只有 `api` + `web` 两个服务：向量索引内嵌在 SQLite，**不需要额外起 Chroma**。`web` 通过 `depends_on: condition: service_healthy` 等 `api` 健康后再起；nginx 已关闭 SSE 缓冲并透传 `X-Forwarded-For` 供后端限流识别真实 IP。
 
-### 4) 测试
+**这套 Compose 不是"写完没跑"**：CI 的 `docker / compose` 作业在真实 Docker 里执行 `docker compose build` → `up -d --wait` → 用 `backend/scripts/http_smoke.py` 经 nginx:8080 跑完整冒烟（首页 / health / meta / 知识库 / 对话 / SSE / 边界拒答 / 评测 / 指标）→ `down -v`。说明：开发机是 Windows 家庭版、无管理员权限也无 WSL，装不了 Docker Desktop，所以 Compose 的真实验证放在 GitHub Actions 的 ubuntu runner 上完成，本地只做了等价的单端口与单元测试验证。
+
+### 4) 单端口模式（云托管 / 单容器，无 nginx）
+
+FastAPI 也能直接托管前端构建产物，一个进程一个端口：
+
+```bash
+cd frontend && npm run build && rm -rf ../backend/static && cp -r dist ../backend/static
+cd ../backend && PORT=8000 python serve.py     # 线上链接就是用这个入口跑的
+```
+
+`backend/static/` 存在时 `app/main.py` 自动挂载 `/assets` 并提供 SPA fallback（`/api/not-exist` 仍返回 404 JSON，不会吞掉接口错误）。`serve.py` 读取 `PORT`、绑定 `0.0.0.0`，开启 `--proxy-headers` 以便云托管反代下拿到真实 IP。
+
+### 5) 测试
 
 ```bash
 cd backend && PYTHONPATH=. python -m unittest discover -s tests -v
-# 9 tests OK（health / meta / kb / 命中引用 / 边界拒答 / SSE 事件序列 / 评测+指标 / MCP 工具清单 / MCP 真实调用）
+# 16 tests OK
+#  smoke：health / meta / kb / 命中引用 / 边界拒答 / SSE 事件序列 / 评测+指标（8）
+#  mcp：工具清单 / 真实 stdio 调用（2）
+#  guard：限流滑动窗口 / 桶隔离 / IP 解析 / token 预算熔断 / 单端口 SPA（6）
+# 另可对任意已部署实例跑端到端冒烟：
+python scripts/http_smoke.py --base http://127.0.0.1:8080 --expect-mode offline
 ```
+
+---
+
+## 上线与部署防护
+
+公网链接暴露的不只是页面，还有模型账单和索引写入能力，所以上线前补了三道闸：
+
+| 防护 | 实现 | 默认阈值 |
+|---|---|---|
+| 按路由分桶限流 | `app/core/ratelimit.py` 内存滑动窗口 + `main.py` 中间件，超限返回 `429` + `Retry-After` | 对话 30 次/分、评测 3 次/5 分（一次评测 60 次模型调用）、重建/上传 10 次/分、只读 120 次/分，按 IP 独立计数 |
+| 每日 token 预算熔断 | `store/db.tokens_today()` 汇总当日 `traces`，`LLMClient.available` 超预算后返回 False | 线上设 `DAILY_TOKEN_BUDGET=300000`（约 270 次问答）；用尽后自动降级离线引擎并打 warning，服务不中断 |
+| 客户端 IP 透传 | nginx 加 `X-Forwarded-For`；`serve.py` / uvicorn 开启 `proxy_headers` | — |
+
+运行时状态可从 `GET /api/meta` 的 `guard` 字段看到：`ratelimit_enabled`、`daily_token_budget`、`tokens_today`、`static_ui`。
+
+**诚实边界**：线上链接由平台分享码保护（未带 `?sharecode=` 时 403），但应用本身仍**没有用户级鉴权**；限流是单实例内存计数、信任反代头（直连 8000 端口可绕过 nginx 但绕不过后端限流，IP 可伪造）；多实例需要换 Redis 或网关限流。
 
 ---
 
@@ -299,8 +338,9 @@ list_documents count= 29
 3. **hash 向量泛化弱**：C20 的误召回就是证据；生产应装 `sentence-transformers` 用 BGE-M3 并重建索引。
 4. **评测集是自建的**：30 条、单次运行、无人工抽检，通过率不能等同于真实用户满意度；多轮判定口径偏严（见上）。
 5. **缓存是精确+语义近似，不是分布式**：单机 SQLite，多实例需换 Redis。
-6. **无鉴权、无限流**：`ESCALATE`/`calculate` 等工具没有权限边界，公网部署前必须加。
-7. **LLM 评测耗时 37 s 且按 token 计费**：不适合每次提交都跑；CI 里只跑离线模式（不依赖密钥与网络），LLM 评测走手动或每日定时。
+6. **公网防护有了，但没有用户级鉴权**：线上已有平台分享码 + IP 分桶限流 + 每日 token 预算熔断，但谁拿到链接都能调用工具（`escalate_to_staff` / `calculate`），也没有按用户计费与审计；限流是单机内存实现、依赖反代头识别 IP，正式多租户产品需要登录态 + 分布式限流。
+7. **LLM 评测耗时 37 s 且按 token 计费**：不适合每次提交都跑；CI 里只跑离线模式（不依赖密钥与网络）与 `limit=5` 冒烟，LLM 全量评测走手动或每日定时。
+8. **Docker Compose 未在开发机本地运行**：开发机无 Docker/WSL/管理员权限，由 GitHub Actions 真实 Docker 环境验证；本机验证的是同一份代码的单端口模式与 16 个单测。
 
 ---
 
@@ -309,20 +349,25 @@ list_documents count= 29
 ```
 campus-agent-platform/
 ├─ backend/
+│  ├─ serve.py                   # 单端口入口：读 PORT，托管 API + static/ 前端
 │  ├─ app/
-│  │  ├─ main.py                 # lifespan 建库建索引、CORS、统一异常出口
+│  │  ├─ main.py                 # lifespan、CORS、限流中间件、统一异常出口、SPA 托管
 │  │  ├─ api/{chat,kb,eval_api,metrics}.py
 │  │  ├─ agent/{router,tools}.py # 编排 + 4 个真实可执行工具
 │  │  ├─ rag/{chunker,embedding,store,bm25,retriever,ingest}.py
 │  │  ├─ llm/{client,offline}.py # 重试/异常映射/token 计量 + 离线抽取式
-│  │  ├─ core/{config,prompt,logging}.py
+│  │  ├─ core/{config,prompt,logging,ratelimit}.py
 │  │  └─ store/db.py             # 会话/埋点/评测/缓存，线程复用连接
 │  ├─ data/{kb_docs,eval}/       # 29 篇知识文档 + 30 条用例
 │  ├─ scripts/extract_kb.py      # 从案例三 prompt1.txt 抽取知识
 │  ├─ mcp_server/{__main__,server}.py # MCP stdio server：6 个工具，复用 app.rag / app.agent.tools
 │  ├─ scripts/mcp_smoke.py       # 真实 MCP Client 冒烟：initialize / list_tools / call_tool
-│  ├─ tests/test_smoke.py        # 7 个 HTTP 链路用例，标准库 unittest，无需 pytest
+│  ├─ scripts/http_smoke.py      # 标准库端到端冒烟（Compose 与线上链接共用）
+│  ├─ static/                    # 单端口模式的前端构建产物（构建生成，不入库）
+│  ├─ tests/test_smoke.py        # 8 个 HTTP 链路用例，标准库 unittest，无需 pytest
 │  ├─ tests/test_mcp.py          # 2 个 MCP 协议级用例（拉起 stdio 子进程）
+│  ├─ tests/test_guard.py        # 6 个部署防护用例（限流 / 预算 / 单端口 SPA）
+
 │  ├─ Dockerfile  requirements.txt  .env.example
 ├─ frontend/
 │  ├─ src/pages/{ChatPage,KnowledgePage,EvalPage}.tsx
@@ -330,7 +375,7 @@ campus-agent-platform/
 │  ├─ src/App.tsx  src/styles.css
 │  ├─ Dockerfile  nginx.conf  vite.config.ts
 ├─ docker-compose.yml
-└─ .github/workflows/ci.yml      # 后端 unittest + 前端 build
+└─ .github/workflows/ci.yml      # 后端 unittest + 前端 build + Docker Compose 冒烟
 ```
 
 ---
@@ -347,4 +392,4 @@ campus-agent-platform/
 | 评测 | 脚本直接调类 | 打 HTTP 全链路，落库、可看趋势 |
 | 可观测 | 日志文件 | 埋点 + 指标接口 + 口径定义 + 前端看板 |
 | 降级 | 单一异常映射 | 8 类降级路径，全部留痕 |
-| 部署 | `python xxx.py` | Docker Compose 一键起，含 healthcheck 与 CI |
+| 部署 | `python xxx.py` | Docker Compose 一键起（CI 真实验证）+ 单端口模式已公网上线，含限流与预算熔断 |
